@@ -24,7 +24,7 @@ crate-type = ["staticlib", "rlib"]
 
 [dependencies]
 # Recovery validation needs the adjacent Config limit getters.
-bf-tree = { path = "..", version = "=0.5.7" }
+bf-tree = { path = "..", version = "=0.5.8" }
 
 [dev-dependencies]
 tempfile = "3.10.1"

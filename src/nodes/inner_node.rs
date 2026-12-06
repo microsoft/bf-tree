@@ -609,7 +609,17 @@ impl ReadGuard<'_> {
         })
     }
 
+    /// Return the child index whose range is <= key
     pub(crate) fn lower_bound(&self, key: &[u8]) -> Result<u16, TreeError> {
+        self.child_bound(key, false)
+    }
+
+    /// Return the child index whose range is < key
+    pub(crate) fn strict_lower_bound(&self, key: &[u8]) -> Result<u16, TreeError> {
+        self.child_bound(key, true)
+    }
+
+    fn child_bound(&self, key: &[u8], strict: bool) -> Result<u16, TreeError> {
         let mut lower = 1;
         let mut upper = self.checked_record_count()?;
         let prefix_len = std::cmp::min(InnerKVMeta::KEY_LOOK_AHEAD_SIZE, key.len());
@@ -623,7 +633,7 @@ impl ReadGuard<'_> {
                 .then_with(|| record.suffix().cmp(suffix))
             {
                 Ordering::Greater => upper = mid,
-                Ordering::Equal => return Ok(mid),
+                Ordering::Equal => return Ok(if strict { mid - 1 } else { mid }),
                 Ordering::Less => lower = mid + 1,
             }
         }

@@ -16,7 +16,7 @@ $ cargo add bf_tree
 Which will add bf_tree as a dependency to your Cargo.toml
 ```toml
 [dependencies]
-bf-tree = "0.5.7"
+bf-tree = "0.5.8"
 ```
 
 An example use of Bf-Tree:
@@ -36,6 +36,15 @@ let read_size = tree.read(b"key", &mut buffer);
 assert_eq!(read_size, LeafReadResult::Found(5));
 assert_eq!(&buffer[..5], b"value");
 ```
+
+### Starting a scan at or before a key
+
+`scan_with_cnt_atbefore(start_key, count, return_field)` and
+`scan_with_end_key_atbefore(start_key, end_key, return_field)` both scan **forward**.
+They start at the greatest live key `<= start_key`. If no such key exists, they
+start at the first greater key instead. The first result counts toward `count`,
+and `end_key` is inclusive. For live keys `10, 30, 50`, a count of two starting
+at `40` returns `30, 50`; starting at `5` returns `10, 30`.
 
 ### Configuration
 

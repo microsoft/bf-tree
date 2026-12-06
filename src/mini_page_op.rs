@@ -218,13 +218,13 @@ pub(crate) trait LeafOperations {
         ReadResult::Base(out)
     }
 
-    /// Returns the pos of the key when scanning, i.e., the keys[pos] >= key.
-    ///
+    /// If a key is given, returns the pos of the key when scanning, i.e., the keys[pos] >= key.
+    /// Otherwise, it returns the end position of the leaf.
     /// If we hit a page with mini page, we need to merge it, consolidate it, then scan.
     /// except for the cache-only mode where we scan the mini-page directly without merging.
     fn get_scan_position(
         &mut self,
-        key: &[u8],
+        key: Option<&[u8]>,
         cache_only: bool,
     ) -> Result<ScanPosition, ScanError> {
         let page_loc = self.get_page_location();
@@ -232,18 +232,18 @@ pub(crate) trait LeafOperations {
         match page_loc {
             PageLocation::Base(offset) => {
                 let base_ref = self.load_base_page(*offset);
-                let pos = base_ref.lower_bound(key);
+                let pos = base_ref.scan_bound(key);
                 Ok(ScanPosition::Base(pos as u32))
             }
             PageLocation::Full(ptr) => {
                 let page_ref = self.load_cache_page(*ptr);
-                let pos = page_ref.lower_bound(key);
+                let pos = page_ref.scan_bound(key);
                 Ok(ScanPosition::Full(pos as u32))
             }
             PageLocation::Mini(ptr) => {
                 if cache_only {
                     let mini_page = self.load_cache_page(*ptr);
-                    let pos = mini_page.lower_bound(key);
+                    let pos = mini_page.scan_bound(key);
                     Ok(ScanPosition::Mini(pos as u32))
                 } else {
                     Err(ScanError::NeedMergeMiniPage)

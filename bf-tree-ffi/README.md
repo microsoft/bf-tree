@@ -4,7 +4,7 @@ This is an **unreleased package candidate**.
 It wraps the existing Rust read, scan, insert, delete, and CPR operations.
 The native operation implementations remain unchanged.
 Recovery validation requires two read-only `Config` getters in the adjacent BF-tree source.
-The native crate version currently reads `0.5.7`.
+The native crate version currently reads `0.5.8`.
 That version number alone does not identify this candidate's additional configuration getters.
 Do not publish this package or replace an existing integration until compatible native and FFI versions receive approval.
 

@@ -2762,11 +2762,9 @@ mod tests {
         let leaf_page_size: usize = 8192;
         let snapshot_num: usize = 10;
         let num_threads: usize = 4;
-        let file_path: String = "target/test_simple.bftree".to_string();
-        let snapshot_file_path: String = "target/test_simple_snapshot.bftree".to_string();
-
-        let tmp_file_path = std::path::PathBuf::from_str(&file_path).unwrap();
-        let tmp_snapshot_file_path = std::path::PathBuf::from_str(&snapshot_file_path).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let tmp_file_path = dir.path().join("index.bftree");
+        let tmp_snapshot_file_path = dir.path().join("snapshot.bftree");
 
         let mut config = Config::new(&tmp_file_path, 128 * 1024); // 128KB buffer pool. insert/split/eviction all triggered
         config.storage_backend(crate::StorageBackend::Std);
@@ -2833,9 +2831,6 @@ mod tests {
             &rs,
             true,
         );
-
-        std::fs::remove_file(tmp_file_path).unwrap();
-        std::fs::remove_file(tmp_snapshot_file_path).unwrap();
     }
 
     /// Testing snapshot for cache-only mode with std::thread

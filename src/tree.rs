@@ -937,7 +937,28 @@ impl BfTree {
         key: &[u8],
         aggressive_split: bool,
         return_high_fence_key: bool,
-        mut high_fence: Option<&mut Vec<u8>>, // For cache-only mode, the high fence of the leaf node will be returned in this vector
+        high_fence: Option<&mut Vec<u8>>,
+    ) -> Result<(PageID, Option<ReadGuard<'_>>), TreeError> {
+        self.traverse_to_leaf_bound(
+            key,
+            aggressive_split,
+            false,
+            None,
+            if return_high_fence_key {
+                high_fence
+            } else {
+                None
+            },
+        )
+    }
+
+    pub(crate) fn traverse_to_leaf_bound(
+        &self,
+        key: &[u8],
+        aggressive_split: bool,
+        strict: bool,
+        mut low_fence: Option<&mut Vec<u8>>,
+        mut high_fence: Option<&mut Vec<u8>>,
     ) -> Result<(PageID, Option<ReadGuard<'_>>), TreeError> {
         let (mut cur_page, mut cur_is_leaf) = self.get_root_page();
         let mut parent: Option<ReadGuard> = None;
@@ -968,14 +989,21 @@ impl BfTree {
 
                 let next_node = next.as_ref();
                 let next_is_leaf = next_node.meta.children_is_leaf();
-                let pos = next.lower_bound(key)?;
+                let pos = if strict {
+                    next.strict_lower_bound(key)?
+                } else {
+                    next.lower_bound(key)?
+                };
                 #[cfg(all(test, not(feature = "shuttle")))]
                 crate::tests::migrated_concurrency::before_inner_child_read();
                 cur_page = next.checked_record(pos)?.value();
                 cur_is_leaf = next_is_leaf;
 
                 // If required and exists, the next key at (pos + 1) is the high fence key
-                if return_high_fence_key && pos + 1 < next.checked_record_count()? {
+                if let Some(v) = low_fence.as_deref_mut().filter(|_| pos != 0) {
+                    *v = next.checked_record(pos)?.full_key();
+                }
+                if high_fence.is_some() && pos + 1 < next.checked_record_count()? {
                     let hk = next.checked_record(pos + 1)?.full_key();
                     if let Some(v) = high_fence.as_deref_mut() {
                         v.resize(hk.len(), 0u8);
@@ -1310,6 +1338,27 @@ impl BfTree {
         cnt: usize,
         return_field: ScanReturnField,
     ) -> Result<ScanIter<'a, 'a>, ScanIterError> {
+        self.scan_count_inner(key, cnt, return_field, false)
+    }
+
+    /// Scan up to `cnt` records starting at the greatest live key `<= key`,
+    /// or the first greater key if there is no predecessor.
+    pub fn scan_with_cnt_atbefore<'a>(
+        &'a self,
+        key: &[u8],
+        cnt: usize,
+        return_field: ScanReturnField,
+    ) -> Result<ScanIter<'a, 'a>, ScanIterError> {
+        self.scan_count_inner(key, cnt, return_field, true)
+    }
+
+    fn scan_count_inner<'a>(
+        &'a self,
+        key: &[u8],
+        cnt: usize,
+        return_field: ScanReturnField,
+        seek_before: bool,
+    ) -> Result<ScanIter<'a, 'a>, ScanIterError> {
         // The start key cannot exceed the configured max key length
         if key.len() > self.config.max_fence_len / 2 || key.len() > MAX_KEY_LEN {
             return Err(ScanIterError::InvalidStartKey);
@@ -1325,7 +1374,7 @@ impl BfTree {
             return Err(ScanIterError::InvalidCount);
         }
 
-        Ok(ScanIter::new_with_scan_count(self, key, cnt, return_field))
+        Ok(ScanIter::seek(self, key, cnt, return_field, seek_before))
     }
 
     /// Scan records in the tree, with start and end keys.
@@ -1335,6 +1384,27 @@ impl BfTree {
         start_key: &[u8],
         end_key: &[u8],
         return_field: ScanReturnField,
+    ) -> Result<ScanIter<'a, 'a>, ScanIterError> {
+        self.scan_end_key_inner(start_key, end_key, return_field, false)
+    }
+
+    /// Scan forward through `end_key` (inclusive), starting at the greatest live key
+    /// `<= start_key`, or the first greater key if there is no predecessor.
+    pub fn scan_with_end_key_atbefore<'a>(
+        &'a self,
+        start_key: &[u8],
+        end_key: &[u8],
+        return_field: ScanReturnField,
+    ) -> Result<ScanIter<'a, 'a>, ScanIterError> {
+        self.scan_end_key_inner(start_key, end_key, return_field, true)
+    }
+
+    fn scan_end_key_inner<'a>(
+        &'a self,
+        start_key: &[u8],
+        end_key: &[u8],
+        return_field: ScanReturnField,
+        seek_before: bool,
     ) -> Result<ScanIter<'a, 'a>, ScanIterError> {
         // The start key cannot exceed the configured max key length
         if start_key.len() > self.config.max_fence_len / 2 || start_key.len() > MAX_KEY_LEN {
@@ -1362,12 +1432,9 @@ impl BfTree {
             return Err(ScanIterError::InvalidKeyRange);
         }
 
-        Ok(ScanIter::new_with_end_key(
-            self,
-            start_key,
-            end_key,
-            return_field,
-        ))
+        let mut iter = ScanIter::seek(self, start_key, usize::MAX, return_field, seek_before);
+        iter.set_end_key(end_key);
+        Ok(iter)
     }
 
     #[doc(hidden)]

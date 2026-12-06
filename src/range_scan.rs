@@ -259,6 +259,20 @@ impl<'b> ScanIter<'_, 'b> {
         scan_cnt: usize,
         return_field: ScanReturnField,
     ) -> Self {
+        Self::seek(tree, start_key, scan_cnt, return_field, false)
+    }
+
+    pub(crate) fn set_end_key(&mut self, end_key: &[u8]) {
+        self.end_key = Some(end_key.to_vec());
+    }
+
+    pub(crate) fn seek(
+        tree: &'b BfTree,
+        start_key: &[u8],
+        scan_cnt: usize,
+        return_field: ScanReturnField,
+        mut seek_before: bool,
+    ) -> Self {
         let backoff = Backoff::new();
         let mut aggressive_split = false;
 
@@ -268,26 +282,102 @@ impl<'b> ScanIter<'_, 'b> {
             None
         };
 
+        let mut boundary = None::<Vec<u8>>;
         loop {
-            let (scan_pos, lock) =
-                match move_cursor_to_leaf(tree, start_key, aggressive_split, next_key.as_mut()) {
-                    Ok((pos, lock)) => (pos, lock),
-                    Err(TreeError::Locked) => {
-                        backoff.spin();
-                        continue;
-                    }
-                    Err(TreeError::NeedRestart) => {
-                        aggressive_split = true;
-                        backoff.spin();
-                        continue;
-                    }
-                    Err(TreeError::CircularBufferFull) => {
-                        _ = tree.evict_from_circular_buffer();
-                        aggressive_split = true;
-                        continue;
-                    }
-                };
+            let strict = boundary.is_some();
+            let key = boundary.as_deref().unwrap_or(start_key);
+            let mut low = Vec::new();
+            let (scan_pos, lock) = match move_cursor_bound(
+                tree,
+                key,
+                aggressive_split,
+                strict,
+                (seek_before && tree.cache_only).then_some(&mut low),
+                next_key.as_mut(),
+            ) {
+                Ok((pos, lock)) => (pos, lock),
+                Err(TreeError::Locked) => {
+                    backoff.spin();
+                    continue;
+                }
+                Err(TreeError::NeedRestart) => {
+                    aggressive_split = true;
+                    backoff.spin();
+                    continue;
+                }
+                Err(TreeError::CircularBufferFull) => {
+                    _ = tree.evict_from_circular_buffer();
+                    aggressive_split = true;
+                    continue;
+                }
+            };
 
+            let mut scan_pos = scan_pos;
+            if seek_before {
+                let leaf: &dyn LeafOperations = match &lock {
+                    ScanLock::S(s) => s,
+                    ScanLock::X(x) => x,
+                };
+                let page = match leaf.get_page_location() {
+                    PageLocation::Base(_) => Some(leaf.load_base_page_from_buffer()),
+                    PageLocation::Full(ptr) | PageLocation::Mini(ptr) => {
+                        Some(leaf.load_cache_page(*ptr))
+                    }
+                    PageLocation::Null => None,
+                };
+                let slot = match &mut scan_pos {
+                    ScanPosition::Mini(i) | ScanPosition::Base(i) | ScanPosition::Full(i) => {
+                        Some(i)
+                    }
+                    ScanPosition::Null => None,
+                };
+                assert_eq!(
+                    page.is_some(),
+                    slot.is_some(),
+                    "scan position must match the locked page"
+                );
+                if !tree.cache_only && strict {
+                    low = page
+                        .expect("backed scan must have a page")
+                        .get_low_fence_full_key();
+                }
+                assert!(
+                    !strict || low.as_slice() < key,
+                    "strict-left seek did not move left"
+                );
+                #[cfg(all(test, not(feature = "shuttle")))]
+                tests::record_seek_visit(leaf.get_page_location(), key, strict);
+                let found = page.zip(slot).is_some_and(|(page, slot)| {
+                    if let Some(pos) = page.live_predecessor(*slot as u16, (!strict).then_some(key))
+                    {
+                        *slot = u32::from(pos);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if !found {
+                    if !tree.cache_only && !strict {
+                        low = page
+                            .expect("backed scan must have a page")
+                            .get_low_fence_full_key();
+                    }
+                    drop(lock);
+                    #[cfg(all(test, not(feature = "shuttle")))]
+                    tests::BEFORE_LEFT_SEEK.with_borrow_mut(|hook| {
+                        if let Some(hook) = hook.take() {
+                            hook(&low);
+                        }
+                    });
+                    if low.is_empty() {
+                        seek_before = false;
+                        boundary = None;
+                    } else {
+                        boundary = Some(low);
+                    }
+                    continue;
+                }
+            }
             return Self {
                 tree,
                 scan_cnt,
@@ -410,7 +500,7 @@ impl<'b> ScanIter<'_, 'b> {
 
 fn promote_or_merge_mini_page<'a>(
     tree: &'a BfTree,
-    key: &[u8],
+    key: Option<&[u8]>,
     leaf: &mut LeafEntryXLocked<'a>,
     parent: ReadGuard<'a>,
 ) -> Result<ScanPosition, TreeError> {
@@ -424,7 +514,7 @@ fn promote_or_merge_mini_page<'a>(
             // upgrade this page to full page.
             let next_level = MiniPageNextLevel::new(*offset);
             let base_page_ref = leaf.load_base_page_from_buffer();
-            let pos = base_page_ref.lower_bound(key);
+            let pos = base_page_ref.scan_bound(key);
 
             // Upgrade only if not empty
             if base_page_ref.meta.meta_count_without_fence() > 0 {
@@ -466,7 +556,7 @@ fn promote_or_merge_mini_page<'a>(
                         tree.storage.finish_dealloc_mini_page(h);
 
                         let base_page_ref = leaf.load_base_page_from_buffer();
-                        let pos = base_page_ref.lower_bound(key);
+                        let pos = base_page_ref.scan_bound(key);
                         if base_page_ref.meta.meta_count_without_fence() > 0 {
                             let full_page_loc = match upgrade_to_full_page(
                                 &tree.storage,
@@ -489,7 +579,7 @@ fn promote_or_merge_mini_page<'a>(
                         leaf.change_to_base_loc();
                         tree.storage.finish_dealloc_mini_page(h);
                         let base_ref = leaf.load_base_page_from_buffer();
-                        let pos = base_ref.lower_bound(key);
+                        let pos = base_ref.scan_bound(key);
                         Ok(ScanPosition::Base(pos as u32))
                     }
                 }
@@ -520,7 +610,7 @@ fn move_cursor_to_leaf_mut<'a>(
 
     check_parent!(tree, pid, parent);
 
-    if let Ok(pos) = leaf.get_scan_position(key, false) {
+    if let Ok(pos) = leaf.get_scan_position(Some(key), false) {
         match pos {
             ScanPosition::Base(_) => {
                 if parent.is_none() || !tree.should_promote_scan_page() {
@@ -539,7 +629,7 @@ fn move_cursor_to_leaf_mut<'a>(
 
     // we need to merge mini page.
 
-    let v = promote_or_merge_mini_page(tree, key, &mut leaf, parent.unwrap())?;
+    let v = promote_or_merge_mini_page(tree, Some(key), &mut leaf, parent.unwrap())?;
     Ok((v, leaf))
 }
 
@@ -547,25 +637,37 @@ fn move_cursor_to_leaf<'a>(
     tree: &'a BfTree,
     key: &[u8],
     aggressive_split: bool,
+    next_key: Option<&mut Vec<u8>>,
+) -> Result<(ScanPosition, ScanLock<'a>), TreeError> {
+    move_cursor_bound(tree, key, aggressive_split, false, None, next_key)
+}
+
+/// Non-strict: seek the first slot in the routed leaf whose key is `>= key`,
+/// or one past the last slot if none qualifies.
+/// Strict: route left on inner equality and position one past the last slot.
+/// When `key` is a finite low fence, this selects the leaf immediately to its left.
+/// Neither mode skips tombstones. An evicted cache-only leaf yields `ScanPosition::Null`.
+fn move_cursor_bound<'a>(
+    tree: &'a BfTree,
+    key: &[u8],
+    aggressive_split: bool,
+    strict: bool,
+    low: Option<&mut Vec<u8>>,
     mut next_key: Option<&mut Vec<u8>>,
 ) -> Result<(ScanPosition, ScanLock<'a>), TreeError> {
-    let (pid, parent) = if tree.cache_only {
-        if let Some(key) = next_key.as_deref_mut() {
-            key.clear();
-        } else {
-            panic!("next_key is None in cache_only mode");
-        }
-        tree.traverse_to_leaf(key, aggressive_split, true, next_key)?
-    } else {
-        tree.traverse_to_leaf(key, aggressive_split, false, None)?
-    };
+    if let Some(high) = next_key.as_deref_mut() {
+        high.clear();
+    }
+    let (pid, parent) =
+        tree.traverse_to_leaf_bound(key, aggressive_split, strict, low, next_key)?;
+    let leaf_key = (!strict).then_some(key);
 
     let mut leaf = tree.mapping_table().get(&pid);
 
     check_parent!(tree, pid, parent);
 
     let mut base_position = None;
-    if let Ok(pos) = leaf.get_scan_position(key, tree.cache_only) {
+    if let Ok(pos) = leaf.get_scan_position(leaf_key, tree.cache_only) {
         match pos {
             ScanPosition::Base(_) => {
                 counter!(ScanBasePage);
@@ -600,17 +702,44 @@ fn move_cursor_to_leaf<'a>(
             }
             // Queue for a required merge rather than repeatedly racing other readers.
             drop(leaf);
-            return move_cursor_to_leaf_mut(tree, key, aggressive_split)
-                .map(|(pos, leaf)| (pos, ScanLock::X(leaf)));
+            if !strict {
+                return move_cursor_to_leaf_mut(tree, key, aggressive_split)
+                    .map(|(pos, leaf)| (pos, ScanLock::X(leaf)));
+            }
+            // The page may have changed representation while upgrading.
+            let mut leaf = tree.mapping_table().get_mut(&pid);
+            check_parent!(tree, pid, parent);
+            if let Ok(pos) = leaf.get_scan_position(leaf_key, false) {
+                return Ok((pos, ScanLock::X(leaf)));
+            }
+            leaf
         }
     };
 
-    let v = promote_or_merge_mini_page(tree, key, &mut x_leaf, parent.unwrap())?;
+    let v = promote_or_merge_mini_page(tree, leaf_key, &mut x_leaf, parent.unwrap())?;
     Ok((v, ScanLock::X(x_leaf)))
 }
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(feature = "shuttle"))]
+    type Visit = (usize, Vec<u8>, bool);
+    #[cfg(not(feature = "shuttle"))]
+    type LeftSeekHook = Box<dyn FnOnce(&[u8])>;
+    #[cfg(not(feature = "shuttle"))]
+    std::thread_local! {
+        static SEEK_TRACE: std::cell::RefCell<Option<Vec<Visit>>> = const { std::cell::RefCell::new(None) };
+        pub(super) static BEFORE_LEFT_SEEK: std::cell::RefCell<Option<LeftSeekHook>> = const { std::cell::RefCell::new(None) };
+    }
+    #[cfg(not(feature = "shuttle"))]
+    pub(super) fn record_seek_visit(loc: &super::PageLocation, key: &[u8], strict: bool) {
+        SEEK_TRACE.with_borrow_mut(|trace| {
+            if let Some(visits) = trace {
+                // Identity of the locked mapping-table entry, not its evictable page buffer.
+                visits.push((std::ptr::from_ref(loc) as usize, key.to_vec(), strict));
+            }
+        });
+    }
     use crate::utils::test_util::install_value_to_buffer;
     use crate::{BfTree, Config};
     use crate::{LeafInsertResult, ScanReturnField};
@@ -764,7 +893,12 @@ mod tests {
             );
             assert_eq!(base.meta.meta_count_without_fence(), 0);
             assert!(matches!(
-                super::super::promote_or_merge_mini_page(&tree, &key, &mut entry, parent.unwrap()),
+                super::super::promote_or_merge_mini_page(
+                    &tree,
+                    Some(&key),
+                    &mut entry,
+                    parent.unwrap()
+                ),
                 Ok(ScanPosition::Base(_))
             ));
             assert!(matches!(entry.get_page_location(), PageLocation::Base(_)));
@@ -904,6 +1038,249 @@ mod tests {
                 move_cursor_to_leaf(&tree, &key, false, None),
                 Ok((ScanPosition::Full(_), ScanLock::X(_)))
             ));
+        }
+
+        #[test]
+        fn predecessor_reseeks_after_split_immediately_left_of_boundary() {
+            use crate::sync::{mpsc, thread, Arc};
+            use std::time::Duration;
+
+            for cache_only in [false, true] {
+                let mut config = Config::default();
+                config.cache_only(cache_only);
+                let tree = Arc::new(BfTree::with_config(config, None).unwrap());
+                let put = |tree: &BfTree, key: u64| {
+                    assert_eq!(
+                        tree.insert(&key.to_be_bytes(), &[1; 128]),
+                        LeafInsertResult::Success
+                    );
+                };
+                for i in 0..256 {
+                    put(&tree, i * 1024);
+                }
+                for i in 32..224u64 {
+                    tree.delete(&(i * 1024).to_be_bytes());
+                }
+                let (boundary_tx, boundary_rx) = mpsc::channel::<u64>();
+                let (done_tx, done_rx) = mpsc::channel();
+                let wait = Duration::from_secs(10);
+                let writer = {
+                    let tree = tree.clone();
+                    thread::spawn(move || {
+                        let boundary = boundary_rx.recv_timeout(wait).unwrap();
+                        let first = boundary - 512;
+                        let last = boundary - 1;
+                        let page = |k: u64| {
+                            tree.traverse_to_leaf(&k.to_be_bytes(), false, false, None)
+                                .unwrap()
+                                .0
+                        };
+                        assert_eq!(page(first), page(last));
+                        for k in first..=last {
+                            put(&tree, k);
+                        }
+                        assert_ne!(page(first), page(last), "target leaf must split");
+                        done_tx.send(()).unwrap();
+                        last
+                    })
+                };
+                super::BEFORE_LEFT_SEEK.with_borrow_mut(|hook| {
+                    *hook = Some(Box::new(move |low| {
+                        boundary_tx
+                            .send(u64::from_be_bytes(low.try_into().unwrap()))
+                            .unwrap();
+                        done_rx.recv_timeout(wait).unwrap();
+                    }))
+                });
+                super::SEEK_TRACE.with_borrow_mut(|trace| *trace = Some(Vec::new()));
+                let mut scan = tree
+                    .scan_with_cnt_atbefore(&(180u64 * 1024).to_be_bytes(), 2, ScanReturnField::Key)
+                    .unwrap();
+                let predecessor = writer.join().unwrap();
+                let visits = super::SEEK_TRACE.with_borrow_mut(|trace| trace.take().unwrap());
+                assert_eq!(visits.len(), 2);
+                assert!(!visits[0].2 && visits[1].2);
+                assert_ne!(visits[0].0, visits[1].0);
+                let mut out = [0; 8];
+                for expected in [predecessor, 224 * 1024] {
+                    assert_eq!(scan.next(&mut out), Some((8, 0)));
+                    assert_eq!(u64::from_be_bytes(out), expected);
+                }
+                assert_eq!(scan.next(&mut out), None);
+            }
+        }
+
+        #[test]
+        fn predecessor_seek_visits_distinct_leaves_under_concurrent_writes() {
+            use crate::sync::{thread, Arc};
+            use std::collections::HashSet;
+            for cache_only in [false, true] {
+                let mut config = Config::default();
+                config.cache_only(cache_only);
+                let tree = Arc::new(BfTree::with_config(config, None).unwrap());
+                for i in 0..4096u64 {
+                    assert_eq!(
+                        tree.insert(&i.to_be_bytes(), &[1; 128]),
+                        LeafInsertResult::Success
+                    );
+                }
+                for i in 128..3800u64 {
+                    tree.delete(&i.to_be_bytes());
+                }
+                let barrier = Arc::new(std::sync::Barrier::new(5));
+                let mut workers = Vec::new();
+                for worker in 0..5u64 {
+                    let (tree, barrier) = (tree.clone(), barrier.clone());
+                    workers.push(thread::spawn(move || {
+                        barrier.wait();
+                        if worker == 4 {
+                            for i in 4096..8192u64 {
+                                assert_eq!(
+                                    tree.insert(&i.to_be_bytes(), &[2; 128]),
+                                    LeafInsertResult::Success
+                                );
+                                if i % 3 == 0 {
+                                    tree.delete(&i.to_be_bytes());
+                                }
+                            }
+                            return;
+                        }
+                        for round in 0..64 {
+                            let key = (3000 + (round * 53 + worker * 7) % 790).to_be_bytes();
+                            super::SEEK_TRACE.with_borrow_mut(|t| *t = Some(Vec::new()));
+                            let mut iter = tree
+                                .scan_with_cnt_atbefore(&key, 2, ScanReturnField::Key)
+                                .unwrap();
+                            let trace = super::SEEK_TRACE.with_borrow_mut(|t| t.take().unwrap());
+                            assert!(trace.len() > 2 && !trace[0].2);
+                            let mut seen = HashSet::new();
+                            for (page, _, _) in &trace {
+                                assert!(seen.insert(page), "revisited a leaf");
+                            }
+                            for pair in trace.windows(2) {
+                                assert!(pair[1].2 && pair[1].1 <= pair[0].1);
+                                if pair[0].2 {
+                                    assert!(pair[1].1 < pair[0].1);
+                                }
+                            }
+                            let mut out = [0; 8];
+                            for expected in [127, 3800] {
+                                assert_eq!(iter.next(&mut out), Some((8, 0)));
+                                assert_eq!(u64::from_be_bytes(out), expected);
+                            }
+                        }
+                    }));
+                }
+                for worker in workers {
+                    worker.join().unwrap();
+                }
+            }
+        }
+
+        #[test]
+        fn predecessor_scans_match_ordered_keys() {
+            use std::collections::BTreeSet;
+
+            for cache_only in [false, true] {
+                let mut config = Config::default();
+                config.cache_only(cache_only);
+                let tree = BfTree::with_config(config, None).unwrap();
+                let mut live = BTreeSet::new();
+                let mut out = [0; 8];
+                {
+                    let mut empty = tree
+                        .scan_with_cnt_atbefore(&[0; 8], 1, ScanReturnField::Key)
+                        .unwrap();
+                    assert_eq!(empty.next(&mut out), None);
+                }
+                for key in (10u64..4000).step_by(2) {
+                    assert_eq!(
+                        tree.insert(&key.to_be_bytes(), &[1; 128]),
+                        LeafInsertResult::Success
+                    );
+                    live.insert(key);
+                }
+                // Force predecessor positioning to cross several leaves with no live records.
+                for key in (400u64..2800).step_by(2) {
+                    tree.delete(&key.to_be_bytes());
+                    live.remove(&key);
+                }
+                for start in [1u64, 10, 11, 398, 399, 400, 1800, 2799, 2800, 3901, 5000] {
+                    for before in [false, true] {
+                        let first = if before {
+                            live.range(..=start).next_back().copied().unwrap_or(start)
+                        } else {
+                            start
+                        };
+                        let key = start.to_be_bytes();
+                        let mut scan = if before {
+                            tree.scan_with_cnt_atbefore(&key, 3, ScanReturnField::Key)
+                        } else {
+                            tree.scan_with_count(&key, 3, ScanReturnField::Key)
+                        }
+                        .unwrap();
+                        for expected in live.range(first..).take(3) {
+                            assert_eq!(scan.next(&mut out), Some((8, 0)));
+                            assert_eq!(u64::from_be_bytes(out), *expected);
+                        }
+                        assert_eq!(scan.next(&mut out), None);
+                        drop(scan);
+                        let end = start + 2;
+                        let mut scan = if before {
+                            tree.scan_with_end_key_atbefore(
+                                &key,
+                                &end.to_be_bytes(),
+                                ScanReturnField::Key,
+                            )
+                        } else {
+                            tree.scan_with_end_key(&key, &end.to_be_bytes(), ScanReturnField::Key)
+                        }
+                        .unwrap();
+                        for expected in live.range(first..=end) {
+                            assert_eq!(scan.next(&mut out), Some((8, 0)));
+                            assert_eq!(u64::from_be_bytes(out), *expected);
+                        }
+                        assert_eq!(scan.next(&mut out), None);
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn predecessor_crosses_evicted_cache_ranges() {
+            let mut config = Config::default();
+            config.cache_only(true).cb_size_byte(64 * 1024);
+            let tree = BfTree::with_config(config, None).unwrap();
+            for key in 0..6000u64 {
+                assert_eq!(
+                    tree.insert(&key.to_be_bytes(), &[1; 128]),
+                    LeafInsertResult::Success
+                );
+            }
+            // Reintroduce one low key, leaving evicted ranges between it and the
+            // newest leaves. Use a forward scan as the oracle for resident keys.
+            tree.insert(&0u64.to_be_bytes(), &[1; 128]);
+            let mut out = [0; 8];
+            let mut live = Vec::new();
+            {
+                let mut iter = tree
+                    .scan_with_count(&[0; 8], 6001, ScanReturnField::Key)
+                    .unwrap();
+                while iter.next(&mut out).is_some() {
+                    live.push(u64::from_be_bytes(out));
+                }
+            }
+            let gap = live.windows(2).max_by_key(|p| p[1] - p[0]).unwrap();
+            assert!(gap[1] - gap[0] > 100);
+            let probe = (gap[1] - 1).to_be_bytes();
+            let mut iter = tree
+                .scan_with_cnt_atbefore(&probe, 2, ScanReturnField::Key)
+                .unwrap();
+            for expected in gap {
+                assert_eq!(iter.next(&mut out), Some((8, 0)));
+                assert_eq!(u64::from_be_bytes(out), *expected);
+            }
+            assert_eq!(iter.next(&mut out), None);
         }
 
         #[test]
