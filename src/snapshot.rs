@@ -26,15 +26,12 @@ use crate::{
     nodes::{leaf_node::MiniPageNextLevel, LeafNode, INVALID_DISK_OFFSET},
     nodes::{InnerNode, InnerNodeBuilder, PageID, DISK_PAGE_SIZE, INNER_NODE_SIZE},
     storage::{make_vfs, LeafStorage, PageLocation, PageTable},
-    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
-    sync::RwLock,
-    utils::{atomic_wait, get_rng, inner_lock::ReadGuard, BfsVisitor, NodeInfo},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::{thread, RwLock},
+    utils::{get_rng, inner_lock::ReadGuard, Backoff, BfsVisitor, NodeInfo},
     wal::{LogEntry, LogEntryImpl, WriteAheadLog},
     BfTree, Config, StorageBackend, WalConfig, WalReader,
 };
-// Used for macOS fallback sleep and tests
-#[allow(unused_imports)]
-use crate::sync::thread;
 
 const BF_TREE_MAGIC_BEGIN: &[u8; 16] = b"BF-TREE-V0-BEGIN";
 const BF_TREE_MAGIC_END: &[u8; 14] = b"BF-TREE-V0-END";
@@ -114,9 +111,6 @@ pub struct CPRSnapShotMgr {
     vfs: RwLock<Arc<dyn VfsImpl>>,
     // Ensuring only one snapshot is in progress at a time.
     snapshot_in_progress: AtomicBool,
-    // Counter used for atomic wait/wake signaling. Incremented when threads release slots.
-    // The snapshot thread waits on this value; worker threads wake it after releasing slots.
-    phase_waiter: AtomicU32,
 }
 
 unsafe impl Sync for CPRSnapShotMgr {}
@@ -242,7 +236,6 @@ impl CPRSnapShotMgr {
             pause_snapshot: AtomicBool::new(false),
             vfs: RwLock::new(vfs),
             snapshot_in_progress: AtomicBool::new(false),
-            phase_waiter: AtomicU32::new(0),
         }
     }
 
@@ -349,54 +342,18 @@ impl CPRSnapShotMgr {
     }
 
     /// Wait for all threads in the old phase to complete their transition.
-    /// Uses atomic wait instead of polling with fixed sleep.
     fn wait_for_phase_completion(&self, target_state: u64) {
-        loop {
-            // Check if all threads have transitioned
-            if self.check_if_phase_completed(target_state) {
-                return;
+        let backoff = Backoff::new();
+        while !self.check_if_phase_completed(target_state) {
+            if backoff.is_completed() {
+                // Shuttle models sleep as a scheduling point, not a blocking wait.
+                #[cfg(all(feature = "shuttle", test))]
+                thread::yield_now();
+                #[cfg(not(all(feature = "shuttle", test)))]
+                thread::sleep(std::time::Duration::from_millis(1));
+            } else {
+                backoff.snooze();
             }
-
-            // Capture current waiter value before waiting
-            let waiter_val = self.phase_waiter.load(Ordering::Acquire);
-
-            // Double-check after loading waiter (avoid missed wake)
-            if self.check_if_phase_completed(target_state) {
-                return;
-            }
-
-            // Wait for notification (futex on Linux, WaitOnAddress on Windows)
-            atomic_wait::wait(&self.phase_waiter, waiter_val);
-
-            // Fallback short sleep for platforms where atomic_wait is a no-op (e.g., macOS)
-            #[cfg(target_os = "macos")]
-            thread::sleep(std::time::Duration::from_millis(1));
-        }
-    }
-
-    /// Wait for all threads to release their slots (all local states become INVALID).
-    /// Used during sweep pause when we need to drain all active threads.
-    fn wait_for_all_slots_released(&self) {
-        loop {
-            // Check if all slots are released
-            if self.check_if_phase_completed(INVALID_SNAPSHOT_STATE) {
-                return;
-            }
-
-            // Capture current waiter value before waiting
-            let waiter_val = self.phase_waiter.load(Ordering::Acquire);
-
-            // Double-check after loading waiter
-            if self.check_if_phase_completed(INVALID_SNAPSHOT_STATE) {
-                return;
-            }
-
-            // Wait for any thread to release its slot
-            atomic_wait::wait(&self.phase_waiter, waiter_val);
-
-            // Fallback short sleep for platforms where atomic_wait is a no-op
-            #[cfg(target_os = "macos")]
-            thread::sleep(std::time::Duration::from_millis(1));
         }
     }
 
@@ -447,10 +404,6 @@ impl CPRSnapShotMgr {
                         .compare_exchange(true, false, Ordering::AcqRel, Ordering::Relaxed)
                         .is_ok());
 
-                    // Wake the snapshot thread since we released a slot
-                    self.phase_waiter.fetch_add(1, Ordering::Release);
-                    atomic_wait::wake_all(&self.phase_waiter);
-
                     return Err(());
                 } else {
                     let version = global_state & SNAPSHOT_STATE_VERSION_MASK;
@@ -466,16 +419,10 @@ impl CPRSnapShotMgr {
     }
 
     /// Free up the thread slot specified by the given thread slot id.
-    /// Always notifies waiting snapshot thread via phase_waiter.
     pub fn release_thread_slot(&self, thread_slot_id: usize) {
         // Clear the local state and slot
         self.set_local_state(&thread_slot_id, INVALID_SNAPSHOT_STATE);
         self.thread_slots[thread_slot_id].store(false, Ordering::Release);
-
-        // Always wake the snapshot thread - it will verify completion via slot scan.
-        // This is simpler and avoids race conditions with counter-based approaches.
-        self.phase_waiter.fetch_add(1, Ordering::Release);
-        atomic_wait::wake_all(&self.phase_waiter);
     }
 
     pub fn get_snapshot_guard(
@@ -687,8 +634,7 @@ impl CPRSnapShotMgr {
 
                 break;
             }
-            // Wait for all threads to release their slots (no polling)
-            self.wait_for_all_slots_released();
+            self.wait_for_phase_completion(INVALID_SNAPSHOT_STATE);
 
             #[cfg(all(feature = "shuttle", test))]
             shuttle::thread::yield_now();
@@ -1154,7 +1100,6 @@ impl CPRSnapShotMgr {
             }
 
             // Wait for all threads to complete phase transition.
-            // Use atomic wait instead of polling with fixed sleep.
             self.wait_for_phase_completion(current_global_state);
 
             #[cfg(all(feature = "shuttle", test))]
@@ -2579,6 +2524,34 @@ mod tests {
     use std::str::FromStr;
     use std::sync::atomic::Ordering;
     use std::sync::{atomic::AtomicBool, Arc};
+
+    #[cfg(feature = "shuttle")]
+    #[test]
+    fn shuttle_phase_wait_progresses_with_a_slow_slot_holder() {
+        use super::{CPRSnapShotMgr, INVALID_SNAPSHOT_STATE};
+        let mut config = shuttle::Config::default();
+        config.max_steps = shuttle::MaxSteps::FailAfter(20_000);
+        let scheduler = shuttle::scheduler::PctScheduler::new_from_seed(0, 1, 4);
+        shuttle::Runner::new(scheduler, config).run(|| {
+            let manager = Arc::new(CPRSnapShotMgr::new(0));
+            let (old, _, _) = manager.reserve_thread_slot().unwrap();
+            let prepare = manager.advance_global_state();
+            let (current, _, _) = manager.reserve_thread_slot().unwrap();
+
+            for (slot, target) in [(old, prepare), (current, INVALID_SNAPSHOT_STATE)] {
+                let worker = manager.clone();
+                let holder = thread::spawn(move || {
+                    for _ in 0..32 {
+                        thread::yield_now();
+                    }
+                    worker.release_thread_slot(slot);
+                });
+                manager.wait_for_phase_completion(target);
+                assert_eq!(manager.get_local_state(&slot), INVALID_SNAPSHOT_STATE);
+                holder.join().unwrap();
+            }
+        });
+    }
 
     #[cfg(not(feature = "shuttle"))]
     mod full_cache_recovery {

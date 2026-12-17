@@ -502,8 +502,10 @@ impl<'a> LeafEntryXLocked<'a> {
                     panic!("Insertion to a base page detected in cache-only mode");
                 }
 
-                // If snapshot guard is valid and protected, then do CPR snapshot
-                if snapshot_guard.is_protected() {
+                let defer_base_version = snapshot_guard.is_protected()
+                    && parent.is_some()
+                    && snapshot_guard.get_local_phase_id() == PhaseId::Rest;
+                if snapshot_guard.is_protected() && !defer_base_version {
                     let local_thread_snapshot_version = snapshot_guard.snapshot_version();
                     let base_page_ref = self.load_base_page_mut();
                     match snapshot_guard.get_local_phase_id() {
@@ -569,8 +571,6 @@ impl<'a> LeafEntryXLocked<'a> {
                     *cache_only,
                 );
 
-                // Guarantee: the new mini-page has the same snapshot version as the thread.
-                // No need to mark it as changed as the corresponding base page already has the updated snapshot version.
                 let mini_page_guard = storage.alloc_mini_page(mini_page_size)?;
 
                 LeafNode::initialize_mini_page(
@@ -586,6 +586,13 @@ impl<'a> LeafEntryXLocked<'a> {
                 self.create_cache_page_loc(mini_loc);
 
                 let mini_page_ref = self.load_cache_page_mut(new_mini_ptr);
+                // Propagate the deferred version on merge; a clean promotion can be discarded.
+                if defer_base_version
+                    && op_type.is_dirty()
+                    && snapshot_guard.snapshot_version() != 0
+                {
+                    mini_page_ref.set_snapshot_version_changed_flag();
+                }
                 let insert_success = mini_page_ref.insert(key, value, op_type, 0);
                 assert!(insert_success);
                 counter!(InsertCreatedMiniPage);
@@ -652,8 +659,9 @@ impl<'a> LeafEntryXLocked<'a> {
 
                     match snapshot_guard.get_local_phase_id() {
                         PhaseId::Rest
-                            if mini_page.get_clean_snapshot_version()
-                                < local_thread_snapshot_version =>
+                            if (*cache_only || op_type.is_dirty())
+                                && mini_page.get_clean_snapshot_version()
+                                    < local_thread_snapshot_version =>
                         {
                             mini_page.set_snapshot_version(
                                 local_thread_snapshot_version,
@@ -1512,4 +1520,98 @@ pub(crate) fn upgrade_to_full_page(
     full_page_ref.next_level = base_page_offset;
 
     Ok(PageLocation::Full(full_page.as_ptr() as *mut LeafNode))
+}
+
+#[cfg(all(test, not(feature = "shuttle")))]
+mod tests {
+    use super::*;
+    use crate::{BfTree, Config, LeafInsertResult};
+
+    #[rstest::rstest]
+    #[case::read_promotion(OpType::Cache)]
+    #[case::write(OpType::Insert)]
+    fn rest_defers_base_io_until_dirty_merge(#[case] op: OpType) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::new(":memory:", 4 * 1024 * 1024);
+        config
+            .leaf_page_size(4096)
+            .cb_min_record_size(4)
+            .cb_max_record_size(256)
+            .cb_max_key_len(8)
+            .read_promotion_rate(0)
+            .write_load_full_page(false)
+            .use_snapshot(true);
+        let tree = BfTree::with_config(config, None).unwrap();
+        let value = [1; 64];
+        for id in 0u64..256 {
+            assert_eq!(
+                tree.insert(&id.to_be_bytes(), &value),
+                LeafInsertResult::Success
+            );
+            if !tree.get_root_page().1 {
+                break;
+            }
+        }
+        let key = 0u64.to_be_bytes();
+        let (pid, parent) = tree.traverse_to_leaf(&key, false, false, None).unwrap();
+        assert!(parent.is_some());
+        drop(parent);
+        tree.cpr_snapshot(dir.path().join("first"));
+
+        let insert = |key: &[u8], value: &[u8], op| {
+            let (id, parent) = tree.traverse_to_leaf(key, false, false, None).unwrap();
+            assert_eq!(id, pid);
+            let mut leaf = tree.mapping_table().get_mut(&pid);
+            leaf.insert(
+                key,
+                value,
+                parent,
+                op,
+                &tree.storage,
+                &tree.write_load_full_page,
+                &tree.cache_only,
+                &tree.mini_page_size_classes,
+            )
+            .unwrap();
+            assert!(
+                leaf.tmp_buffer.is_none(),
+                "REST insert loaded the base page"
+            );
+        };
+        assert!(matches!(
+            tree.mapping_table().get(&pid).get_page_location(),
+            PageLocation::Base(_)
+        ));
+        let expected = if op.is_dirty() { [2; 64] } else { value };
+        insert(&key, &expected, op);
+        if !op.is_dirty() {
+            // Promote another record on the same mini after a version transition.
+            tree.cpr_snapshot(dir.path().join("second"));
+            insert(&1u64.to_be_bytes(), &value, OpType::Cache);
+        }
+
+        let (_, parent) = tree.traverse_to_leaf(&key, false, false, None).unwrap();
+        let mut leaf = tree.mapping_table().get_mut(&pid);
+        let PageLocation::Mini(ptr) = *leaf.get_page_location() else {
+            panic!("expected mini")
+        };
+        let mini = leaf.load_cache_page_mut(ptr);
+        let version = mini.get_clean_snapshot_version();
+        leaf.merge_mini_page_and_dealloc(mini, &tree.storage, parent.unwrap())
+            .unwrap();
+        if op.is_dirty() {
+            assert!(version > 0);
+            assert_eq!(
+                leaf.load_base_page_from_buffer()
+                    .get_clean_snapshot_version(),
+                version
+            );
+        } else {
+            assert!(leaf.tmp_buffer.is_none(), "clean eviction touched the base");
+        }
+        drop(leaf);
+        let mut buf = [0; 64];
+        assert_eq!(tree.read(&key, &mut buf), LeafResult::Found(64));
+        assert_eq!(buf, expected);
+    }
 }
