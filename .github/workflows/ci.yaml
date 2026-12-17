@@ -92,7 +92,7 @@ jobs:
         run: >
           cargo test --lib --features shuttle --release --
           tests::linearizability allocation_publication
-          circular_buffer_tail_queries shuttle_visitors_retry
+          circular_buffer_tail_queries shuttle_visitors_retry shuttle_phase_wait_progresses
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:

@@ -62,6 +62,54 @@ impl Drop for TestNode {
 }
 
 #[test]
+fn checked_child_index_matches_separator_rank() {
+    for count in 0..=96u16 {
+        let mut builder = InnerNodeBuilder::new();
+        builder
+            .set_children_is_leaf(true)
+            .set_left_most_page_id(PageID::from_id(0));
+        let separators: Vec<_> = (1..=count)
+            .map(|i| {
+                let mut key = b"shared-prefix".to_vec();
+                key.extend_from_slice(&(3 * i).to_be_bytes());
+                builder.add_record(key.clone(), PageID::from_id(u64::from(i)));
+                key
+            })
+            .collect();
+        let node = TestNode(builder.build(INVALID_SNAPSHOT_VERSION));
+        let reader = node.read();
+        let verify = |key: &[u8]| {
+            for (index, rank) in [
+                (
+                    reader.lower_bound(key).unwrap(),
+                    separators.partition_point(|s| s.as_slice() <= key),
+                ),
+                (
+                    reader.strict_lower_bound(key).unwrap(),
+                    separators.partition_point(|s| s.as_slice() < key),
+                ),
+            ] {
+                assert_eq!(usize::from(index), rank);
+                assert_eq!(
+                    reader.checked_record(index).unwrap().value(),
+                    PageID::from_id(rank as u64)
+                );
+            }
+        };
+        for key in [b"".as_slice(), b"shared", b"shared-prefix", &[255]] {
+            verify(key);
+        }
+        for suffix in 0..=3 * count + 1 {
+            let mut probe = b"shared-prefix".to_vec();
+            probe.extend_from_slice(&suffix.to_be_bytes());
+            verify(&probe);
+            probe.push(0);
+            verify(&probe);
+        }
+    }
+}
+
+#[test]
 fn inner_read_bounds_preserve_routing_and_fences() {
     let node = TestNode::new();
     let reader = node.read();

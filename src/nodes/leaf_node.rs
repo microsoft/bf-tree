@@ -1036,6 +1036,34 @@ impl LeafNode {
         index
     }
 
+    /// If key is set, return the index of the smallest key greater than or equal to the given key.
+    /// Otherwise, return the end position of the leaf.
+    pub(crate) fn scan_bound(&self, key: Option<&[u8]>) -> u16 {
+        key.map_or_else(
+            || self.meta.meta_count_with_fence(),
+            |key| self.lower_bound(key),
+        )
+    }
+
+    /// Return the exact live match at `bound`, or the last live slot before it.
+    /// `bound` is `lower_bound(key)` in the starting leaf and one past the last slot in earlier leaves.
+    pub(crate) fn live_predecessor(&self, bound: u16, key: Option<&[u8]>) -> Option<u16> {
+        // bound points to the first key greater than or equal to the given key.
+        if bound < self.meta.meta_count_with_fence() {
+            let meta = self.get_kv_meta(bound as usize);
+            if !meta.op_type().is_absent() && key.is_some_and(|key| self.key_cmp(meta, key).is_eq())
+            {
+                return Some(bound);
+            }
+        }
+
+        // bound points to the first key greater than the given key or one past the last key in the leaf.
+        // Walking backwards to find the first key that is not absent (live) before the bound.
+        (self.first_meta_pos_after_fence()..bound)
+            .rev()
+            .find(|&i| !self.get_kv_meta(i as usize).op_type().is_absent())
+    }
+
     pub(crate) fn lower_bound(&self, key: &[u8]) -> u16 {
         let mut lower = self.first_meta_pos_after_fence();
         let mut upper = self.meta.meta_count_with_fence();
